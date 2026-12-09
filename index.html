@@ -98,7 +98,7 @@
     // di file yg ter-cache. Kalau browser seseorang masih memegang versi index.html yang
     // BELUM punya skrip ini sama sekali, kunjungan itu tetap perlu 1x hard refresh manual --
     // setelah itu, semua update berikutnya akan otomatis.
-    window.BUILD_VERSION = '2026-11-16-01';
+    window.BUILD_VERSION = '2026-12-09-01';
     (function () {
       try {
         fetch(location.pathname + '?_cachebust=' + Date.now(), { cache: 'no-store' })
@@ -175,6 +175,16 @@
       <div class="flex justify-end space-x-3">
         <button onclick="closeModal()" class="px-5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition">Tutup</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Splash singkat saat buka app -- menutupi layar selagi cek sesi login tersimpan (lihat
+       attemptAutoLogin di script bawah), supaya form login TIDAK sempat kelihatan berkedip kalau
+       ternyata user sudah pernah login & bisa langsung masuk ke dashboard. -->
+  <div id="bootSplash" class="fixed inset-0 z-[70] flex items-center justify-center" style="background:#f6f3ea">
+    <div class="flex flex-col items-center gap-4">
+      <img src="logo.png" alt="My-Courses" class="w-16 h-16 rounded-2xl shadow-lg">
+      <i class="fa-solid fa-spinner fa-spin text-xl" style="color:var(--gold-500)"></i>
     </div>
   </div>
 
@@ -256,7 +266,7 @@
         <button onclick="installApp()" id="btnInstallApp" class="btn-navy-gold items-center space-x-2 text-white font-bold px-3.5 py-2 rounded-xl text-xs transition" style="display:none">
           <i class="fa-solid fa-download"></i><span class="hidden sm:inline">Instal Aplikasi</span>
         </button>
-        <button onclick="location.reload()" class="w-10 h-10 rounded-xl bg-slate-100 hover:bg-red-50 hover:text-red-600 text-slate-600 flex items-center justify-center transition">
+        <button onclick="logoutApp()" title="Keluar (hapus sesi login tersimpan)" class="w-10 h-10 rounded-xl bg-slate-100 hover:bg-red-50 hover:text-red-600 text-slate-600 flex items-center justify-center transition">
           <i class="fa-solid fa-power-off"></i>
         </button>
       </div>
@@ -691,6 +701,64 @@
 
     function closeModal() { document.getElementById('customModal').classList.add('hidden'); }
 
+    // ===== SESI LOGIN TERSIMPAN -- supaya tidak perlu login ulang tiap buka app =====
+    // Disimpan di localStorage (per-perangkat/browser, tidak pernah dikirim ke mana pun selain
+    // ke GAS_WEB_APP_URL milik sendiri saat verifikasi ulang). Ini pertukaran yang wajar utk LMS
+    // ini (password baku sederhana, bukan data finansial) demi UX "login sekali, lalu auto-masuk".
+    const AUTH_STORAGE_KEY = 'mycourses_auth_v1';
+    function saveAuthSession(npm, pass) {
+      try { localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ npm, pass })); } catch (e) {}
+    }
+    function clearAuthSession() {
+      try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch (e) {}
+    }
+    function readAuthSession() {
+      try {
+        const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) { return null; }
+    }
+    function hideBootSplash() {
+      const el = document.getElementById('bootSplash');
+      if (el) el.remove();
+    }
+
+    // Satu fungsi inti login dipakai baik oleh submit manual (handleLogin) maupun auto-login diam2
+    // dari sesi tersimpan (attemptAutoLogin) -- supaya logikanya selalu sama persis, termasuk
+    // SELALU ambil data dashboard yang terbaru dari server tiap kali app dibuka (bukan dari cache).
+    function performLogin(npm, pass, opts) {
+      const silent = (opts && opts.silent) || false;
+      return fetch(GAS_WEB_APP_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'login', npm: npm, password: pass })
+      })
+        .then(res => res.json())
+        .then(result => {
+          if (result.status !== 'success') {
+            // Kalau sesi tersimpan ternyata ditolak server (password diganti dosen/admin, dll),
+            // hapus supaya tidak looping -- user akan diminta login manual lagi.
+            if (silent) clearAuthSession();
+            return { ok: false, message: result.message };
+          }
+
+          currentUser = result.user; // { npm, nama, prodi, kelas, role } — dari sheet Users
+          saveAuthSession(npm, pass);
+
+          document.getElementById('loginPage').classList.add('hidden');
+          document.getElementById('dashboardPage').classList.remove('hidden');
+
+          document.getElementById('userName').innerText = currentUser.nama;
+          document.getElementById('userSub').innerText = `NPM: ${currentUser.npm} • Prodi ${currentUser.prodi}`;
+          document.getElementById('bannerUser').innerText = currentUser.nama;
+          document.getElementById('roleBadge').innerText = currentUser.role === 'lecturer' ? 'Dosen' : 'Mahasiswa';
+
+          loadDashboard(); // selalu fetch ulang dari server -> data yg tampil selalu yg terbaru
+          return { ok: true };
+        })
+        .catch(err => ({ ok: false, message: 'Tidak bisa terhubung ke server: ' + err.message, networkError: true }));
+    }
+
     function handleLogin() {
       const npm = document.getElementById('npm').value.trim();
       const pass = document.getElementById('pass').value.trim();
@@ -704,40 +772,35 @@
       btn.disabled = true;
       btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Memeriksa akun...</span>';
 
-      // Login sekarang divalidasi ke sheet Users lewat GAS (doPost action: 'login'),
-      // bukan lagi dicocokkan dengan string literal di frontend.
-      fetch(GAS_WEB_APP_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'login', npm: npm, password: pass })
-      })
-      .then(res => res.json())
-      .then(result => {
-        if (result.status !== 'success') {
-          showToast('Login Gagal', result.message || 'NPM/NIDN atau Password salah.', 'error');
+      performLogin(npm, pass).then(r => {
+        if (!r.ok) {
+          showToast('Login Gagal', r.message || 'NPM/NIDN atau Password salah.', 'error');
           btn.disabled = false;
           btn.innerHTML = '<span>Masuk Portal My-Courses</span><i class="fa-solid fa-arrow-right text-xs"></i>';
-          return;
         }
-
-        currentUser = result.user; // { npm, nama, prodi, kelas, role } — dari sheet Users
-
-        document.getElementById('loginPage').classList.add('hidden');
-        document.getElementById('dashboardPage').classList.remove('hidden');
-
-        document.getElementById('userName').innerText = currentUser.nama;
-        document.getElementById('userSub').innerText = `NPM: ${currentUser.npm} • Prodi ${currentUser.prodi}`;
-        document.getElementById('bannerUser').innerText = currentUser.nama;
-        document.getElementById('roleBadge').innerText = currentUser.role === 'lecturer' ? 'Dosen' : 'Mahasiswa';
-
-        loadDashboard();
-      })
-      .catch(err => {
-        showToast('Gagal', 'Tidak bisa terhubung ke server: ' + err.message, 'error');
-        btn.disabled = false;
-        btn.innerHTML = '<span>Masuk Portal My-Courses</span><i class="fa-solid fa-arrow-right text-xs"></i>';
       });
     }
+
+    // Tombol keluar (ikon power) di nav sekarang benar2 logout: hapus sesi tersimpan dulu,
+    // baru reload -- supaya tidak otomatis masuk lagi detik itu juga.
+    function logoutApp() {
+      clearAuthSession();
+      location.reload();
+    }
+
+    // Dipanggil begitu DOM siap: kalau ada sesi tersimpan, coba login ulang DIAM-DIAM (tanpa
+    // menampilkan form login dulu) sambil splash logo tampil -- begitu dashboard siap/gagal,
+    // splash dilepas. Kalau tidak ada sesi tersimpan, langsung lepas splash & tampilkan form login.
+    document.addEventListener('DOMContentLoaded', () => {
+      const saved = readAuthSession();
+      if (!saved || !saved.npm || !saved.pass) { hideBootSplash(); return; }
+      performLogin(saved.npm, saved.pass, { silent: true }).then(r => {
+        hideBootSplash();
+        if (!r.ok && r.networkError) {
+          showToast('Gagal Terhubung', 'Tidak bisa cek sesi login otomatis, silakan masuk manual.', 'error');
+        }
+      });
+    });
 
     function loadDashboard() {
       const mkGrid = document.getElementById('mkGrid');
